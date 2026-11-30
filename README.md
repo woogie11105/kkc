@@ -30,12 +30,14 @@ python scripts/fetch_subway_map.py   # OpenStreetMap → data/processed/subway_m
 python scripts/build_data.py --rent "seoul_data/서울특별시_전월세가_2025.csv"     --dist "seoul_data/서울교통공사 역간거리 및 소요시간_240810.csv"     --transfer "seoul_data/서울교통공사_환승역거리 소요시간 정보_20260831.csv"     --coords "seoul_data/서울교통공사_1_8호선 역사 좌표(위경도) 정보_20250814.csv"     --stores "seoul_data/소상공인시장진흥공단_상가(상권)정보_서울_202609.csv"     --bus-routes "seoul_data/서울시버스노선별정류소정보(20261102).xlsx"     --bus-speed "seoul_data/tpss_route_section_speedh_2026.11.09-11.15.csv"     --bus-turn "seoul_data/tpss_sta_route_hturn_2026.11.09-11.15.csv"
 ```
 결과(2026-11-18 빌드): 거래 639,959건(계약 2023-09~2026-02), 월세 모델 MAE 15.2만원(최근 계약 20% 검증, 기존 설정 15.9), 지하철 240역, 25개 구. (2026-11-26 OSM 노선 보강 후 403역)
+2026-11-30 재빌드: 월세·전세 모델 분리 + 신규/갱신 + 보증금 피처 → 환산 MAE 15.2 → 12.9만원 (같은 검증 방식).
 
 다른 파일로 빌드할 때:
 ```bash
 python scripts/build_data.py --rent data/raw/rent_*.csv --dist data/raw/역간거리.csv \
     --transfer data/raw/환승.csv --coords data/raw/역좌표.csv --stores data/raw/상가_서울.csv
 python scripts/train_fov.py data/raw/photos --epochs 10   # 0.5x·1x 실내 사진 (EXIF 유지)
+python scripts/unsplash_listings.py                        # 예시 매물 사진 → data/raw/listing_photos (UNSPLASH_ACCESS_KEY 필요)
 ```
 결과는 `models/`, `data/processed/`(구: regions·deals, 동: dongs·deals_dong, 역: stations)에 생기고 커밋하지 않는다.
 

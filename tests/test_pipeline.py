@@ -66,6 +66,49 @@ def test_region_rents_same_btype_for_all_regions():
     assert r["강남구"] - r["관악구"] < 55  # 강남 최빈(오피스텔)로 예측했다면 +40이 더 붙음
 
 
+def _fake_mixed(n=600):
+    """월세: 보증금이 1000만 늘 때마다 월세 5만 감소, 갱신은 10만 싸다. 전세: 강남 2억, 관악 1억."""
+    import numpy as np
+    rng = np.random.default_rng(1)
+    gu = rng.choice(["강남구", "관악구"], n)
+    jeonse = rng.random(n) < 0.3
+    renew = (rng.random(n) < 0.3).astype(float)
+    dep_m = rng.choice([500, 1000, 3000, 5000], n)
+    rent_m = np.where(gu == "강남구", 90, 60) - dep_m / 1000 * 5 - renew * 10 + rng.normal(0, 1, n)
+    return pd.DataFrame({"gu": gu, "dong": gu + "동", "area_m2": 20.0, "floor": 3, "build_year": 2010,
+                         "contract_ym": rng.choice([202601, 202602], n), "btype": "연립다세대", "renew": renew,
+                         "deposit": np.where(jeonse, np.where(gu == "강남구", 20000, 10000) + rng.normal(0, 100, n), dep_m),
+                         "rent": np.where(jeonse, 0, rent_m)})
+
+
+def test_monthly_rent_predicted_at_same_deposit():
+    from kkc.price.model import price_gap
+    model, _, _ = train(_fake_mixed())
+    li = pd.DataFrame({"gu": ["관악구"] * 2, "dong": ["관악구동"] * 2, "area_m2": 20.0, "floor": 3, "build_year": 2010,
+                       "contract_ym": 202602, "btype": "연립다세대", "deposit": [500, 5000], "rent": [57.5, 35.0]})
+    gap = price_gap(model, li)  # 두 매물 모두 그 보증금에서의 신규 시세 그대로
+    assert abs(gap.iloc[0]) < 3 and abs(gap.iloc[1]) < 3
+
+
+def test_jeonse_predicted_as_deposit():
+    from kkc.price.model import CONVERSION_RATE, price_gap
+    model, _, _ = train(_fake_mixed())
+    li = pd.DataFrame({"gu": ["강남구"] * 2, "dong": ["강남구동"] * 2, "area_m2": 20.0, "floor": 3, "build_year": 2010,
+                       "contract_ym": 202602, "btype": "연립다세대", "deposit": [20000, 25000], "rent": [0, 0]})
+    gap = price_gap(model, li)
+    assert abs(gap.iloc[0]) < 3  # 시세 그대로
+    assert gap.iloc[1] == pytest.approx(5000 * CONVERSION_RATE / 12, abs=3)  # 5000만 비싼 전세 → 환산 약 23만 비쌈
+
+
+def test_new_contract_is_the_market_price():
+    """앱의 매물은 신규 계약이라 갱신(5% 상한으로 싼 계약) 시세로 비교하면 안 된다."""
+    from kkc.price.model import price_gap
+    model, _, _ = train(_fake_mixed())
+    li = pd.DataFrame({"gu": ["관악구"], "dong": ["관악구동"], "area_m2": 20.0, "floor": 3, "build_year": 2010,
+                       "contract_ym": 202602, "btype": "연립다세대", "deposit": [1000], "rent": [55.0]})
+    assert abs(price_gap(model, li).iloc[0]) < 3  # 갱신까지 섞어 평균냈다면 약 3만 '비싼' 쪽으로 나온다
+
+
 def test_load_seoul_metro(tmp_path):
     d = tmp_path / "dist.csv"
     d.write_text("연번,호선,역명,운행시간(분),역간거리(km),호선별누계(km)\n"
@@ -121,15 +164,16 @@ def test_train_and_predict_fov_smoke(tmp_path):
 def test_load_rent_seoul_format(tmp_path):
     p = tmp_path / "seoul.csv"
     p.write_text(
-        "접수년도,자치구명,법정동명,층,계약일,전월세구분,임대면적,보증금(만원),임대료(만원),건축년도,건물용도\n"
-        '"2025",관악구,신림동,3,"20260202",월세,20.5,"1000","50","2015",연립다세대\n'
-        '"2025",강남구,역삼동,,"20251103",전세,30,"20000","0",,단독다가구\n'
-        '"2025",강남구,역삼동,9,"20251103",월세,84,"50000","200","2010",아파트\n',
+        "접수년도,자치구명,법정동명,층,계약일,전월세구분,임대면적,보증금(만원),임대료(만원),건축년도,건물용도,신규계약구분\n"
+        '"2025",관악구,신림동,3,"20260202",월세,20.5,"1000","50","2015",연립다세대,신규\n'
+        '"2025",강남구,역삼동,,"20251103",전세,30,"20000","0",,단독다가구,갱신\n'
+        '"2025",강남구,역삼동,9,"20251103",월세,84,"50000","200","2010",아파트,신규\n',
         encoding="cp949")
     df = load_rent(p)
     assert list(df.gu) == ["관악구", "강남구"]  # 아파트 제외, 층·건축년도 빈 값은 유지
     assert df.contract_ym.tolist() == [202602, 202511]
     assert df.btype.tolist() == ["연립다세대", "단독다가구"]
+    assert df.renew.tolist() == [0.0, 1.0]  # 갱신 계약 표시
     assert df.iloc[0][["dong", "area_m2", "deposit", "rent"]].tolist() == ["신림동", 20.5, 1000, 50]
 
 

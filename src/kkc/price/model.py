@@ -1,21 +1,32 @@
-"""Gradient Boosting 회귀로 월세 예측 + 시세 대비 비교.
+"""Gradient Boosting 회귀로 월세·전세 시세 예측 + 시세 대비 비교.
 
-데이터: 국토교통부 전월세 실거래가 (자치구/법정동, 전용면적, 층, 건축년도, 보증금, 월세 ...).
-보증금이 매물마다 달라서 '환산 월세' = 월세 + 보증금 × 전환율/12 로 맞춘 뒤 학습한다.
+데이터: 국토교통부 / 서울시 전월세 실거래가 (자치구/법정동, 면적, 층, 건축년도, 보증금, 월세, 신규/갱신 ...).
+월세와 전세를 따로 학습한다 (2026-11-30 실험, 최근 계약 20% 검증, 500회 반복):
+  - 월세: '같은 보증금일 때의 월세'를 예측 (보증금·월세 비율이 전환율 5.5%와 안 맞아서 환산월세 하나로는 틀림)
+          월세 MAE 14.6 → 12.0만, 신규 원룸 10.7 → 8.9만
+  - 전세: 전세금을 예측 (보증금이 곧 정답이라 피처에서 뺌). 환산 MAE 16.7 → 15.5만
+  - 신규/갱신 피처: 갱신 계약(5% 상한)은 시세보다 싸다. 앱의 매물은 신규 계약으로 보고 예측한다.
+비교·오차 범위는 둘 다 '환산 월세' = 월세 + 보증금 × 전환율/12 (만원) 단위.
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.metrics import mean_absolute_error
 
 from kkc.data import col, read_table
 
 CONVERSION_RATE = 0.055  # 전월세 전환율(연). TODO: 한국부동산원 최신 값으로 교체
 
-FEATURES = ["gu", "dong", "area_m2", "floor", "build_year", "contract_ym", "btype"]
+BASE = ["gu", "dong", "area_m2", "floor", "build_year", "contract_ym", "btype"]
 CATEGORICAL = ["gu", "dong", "btype"]
 BTYPES = ["단독다가구", "연립다세대", "오피스텔"]  # 서울시 전월세가 '건물용도' (아파트 제외)
+
+
+def _renew(raw: pd.DataFrame):
+    """'신규계약구분'(서울시) / '계약구분'(국토부) → 갱신 1, 신규 0, 모름 NaN. 컬럼이 없는 파일은 전부 NaN."""
+    c = next((c for c in raw.columns if "계약구분" in c), None)
+    return (raw[c] == "갱신").astype(float).where(raw[c].notna()) if c else np.nan
 
 
 def load_rent(path) -> pd.DataFrame:
@@ -39,14 +50,15 @@ def load_rent(path) -> pd.DataFrame:
     df = pd.DataFrame({
         "gu": gu, "dong": dong, "area_m2": area, "floor": raw[col(raw, "층")],
         "build_year": raw[col(raw, "건축년도")], "contract_ym": ym,
-        "deposit": raw[col(raw, "보증금")], "rent": rent, "btype": btype,
+        "deposit": raw[col(raw, "보증금")], "rent": rent, "btype": btype, "renew": _renew(raw),
     })
     return df[seoul].dropna(subset=["gu", "dong", "area_m2", "contract_ym", "deposit", "rent"]).reset_index(drop=True)
 
 
-def region_rents(model, df: pd.DataFrame, area_m2: float = 20.0, by: tuple = ("gu",)) -> pd.Series:
-    """지역별 '표준 원룸'(전용 area_m2, 최근 계약월, 그 지역의 층·건축년도, 전체 최빈 건물용도) 예측 환산월세(만원).
-    by=("gu",): 자치구별(동은 그 구의 대표 동), by=("gu", "dong"): 동별."""
+def region_rents(model, df: pd.DataFrame, area_m2: float = 20.0, by: tuple = ("gu",),
+                 deposit: float = 1000) -> pd.Series:
+    """지역별 '표준 원룸'(전용 area_m2, 보증금 deposit 월세 신규 계약, 최근 계약월, 그 지역의 층·건축년도,
+    전체 최빈 건물용도) 예측 환산월세(만원). by=("gu",): 자치구별(동은 그 구의 대표 동), by=("gu", "dong"): 동별."""
     agg = {"floor": ("floor", "median"), "build_year": ("build_year", "median")}
     if "dong" not in by:
         agg["dong"] = ("dong", lambda s: s.mode()[0])
@@ -55,7 +67,8 @@ def region_rents(model, df: pd.DataFrame, area_m2: float = 20.0, by: tuple = ("g
     rows["btype"] = df.btype.mode()[0] if df.btype.notna().any() else None
     rows["area_m2"] = area_m2
     rows["contract_ym"] = df.contract_ym.max()
-    return pd.Series(model.predict(_prep(rows)), index=rows.set_index(list(by)).index).round(1)
+    rows["deposit"], rows["rent"] = deposit, 1  # rent > 0 = 월세 모델로 (값 자체는 안 씀)
+    return pd.Series(model.predict(rows), index=rows.set_index(list(by)).index).round(1)
 
 
 # shortcut: 방 개수 컬럼이 없어서 면적으로 구분(원룸 ≤ 33㎡=10평, 투룸 33~66㎡). 방 수 데이터가 생기면 그걸로.
@@ -82,11 +95,46 @@ def converted_rent(deposit_manwon: pd.Series, rent_manwon: pd.Series) -> pd.Seri
     return rent_manwon + deposit_manwon * CONVERSION_RATE / 12
 
 
-def _prep(df: pd.DataFrame) -> pd.DataFrame:
-    X = df[FEATURES].copy()
-    for c in CATEGORICAL:
-        X[c] = X[c].astype("category")
-    return X
+class RentModel:
+    """월세 모델(같은 보증금일 때 월세) + 전세 모델(전세금). predict → 환산월세(만원).
+    rent > 0 이면 월세, 0 이면 전세. 입력에 renew가 없으면 신규 계약(0)으로 본다 (앱의 매물 = 지금 나온 신규 매물)."""
+
+    def __init__(self, seed: int = 42):
+        self.seed, self.models, self.top = seed, {}, set()
+
+    def _X(self, df: pd.DataFrame, kind: str) -> pd.DataFrame:
+        X = df.reindex(columns=BASE).assign(renew=df["renew"] if "renew" in df else 0.0)
+        if kind == "월세":
+            X["log_dep"] = np.log1p(df.deposit)
+        # HGB 범주 최대 255개라 거래 많은 동 255곳만 쓰고 나머지는 결측(=구 정보로 예측). 예측 때 모르는 동도 결측.
+        X["dong"] = X.dong.where(X.dong.isin(self.top))
+        for c in CATEGORICAL:
+            X[c] = X[c].astype("category")
+        return X
+
+    def fit(self, df: pd.DataFrame) -> "RentModel":
+        self.top = set(df.dong.value_counts().index[:255])
+        for kind, d in _by_kind(df):
+            if len(d) < 10:  # 이 계약 종류 거래가 없으면 그 모델은 없음 → 예측 NaN
+                continue
+            # 서울시 전월세가 64만 건, 최근 3개월 검증: 기본 설정 MAE 16.9 → 이 설정 15.8만원 (2026-11-18 실험)
+            m = HistGradientBoostingRegressor(categorical_features="from_dtype", random_state=self.seed,
+                                              max_iter=2000, max_leaf_nodes=127)
+            self.models[kind] = m.fit(self._X(d, kind), d.rent if kind == "월세" else d.deposit)
+        return self
+
+    def predict(self, df: pd.DataFrame) -> np.ndarray:
+        out = pd.Series(np.nan, index=df.index)
+        for kind, d in _by_kind(df):
+            if kind in self.models and len(d):
+                p = self.models[kind].predict(self._X(d, kind))
+                out[d.index] = converted_rent(d.deposit, p) if kind == "월세" else converted_rent(p, 0)
+        return out.to_numpy()
+
+
+def _by_kind(df: pd.DataFrame):
+    m = df.rent > 0
+    return [("월세", df[m]), ("전세", df[~m])]
 
 
 def error_band(df: pd.DataFrame, residual: pd.Series, lo: float = 0.1, hi: float = 0.9) -> dict:
@@ -109,26 +157,17 @@ def band_for(band: dict, rent: float, area_m2: float, fallback: float = 0.0) -> 
 
 
 def train(df: pd.DataFrame, seed: int = 42):
-    """df: FEATURES + deposit, rent 컬럼. 반환: (model, 검증 MAE[만원], 오차 범위 error_band).
+    """df: BASE + deposit, rent (+ renew) 컬럼. 반환: (RentModel, 검증 MAE[환산 만원], 오차 범위 error_band).
     검증 = 계약월이 가장 최근인 20% (앱은 '지금 시세'를 묻기 때문. 무작위 분할은 같은 건물 반복 계약이
     양쪽에 들어가 MAE가 부풀려짐). 검증 후 전체 데이터로 다시 학습해서 반환."""
-    df = df.sort_values("contract_ym", kind="stable")
+    df = df.sort_values("contract_ym", kind="stable").reset_index(drop=True)
     y = converted_rent(df["deposit"], df["rent"])
-    X = _prep(df)
-    # HGB 범주 최대 255개라 거래 많은 동 255곳만 쓰고 나머지는 결측(=구 정보로 예측). 예측 때 모르는 동도 결측 처리됨.
-    top = X["dong"].value_counts().index[:255]
-    X["dong"] = X["dong"].where(X["dong"].isin(top))
-    cut = int(len(X) * 0.8)
-    # 서울시 전월세가 64만 건, 최근 3개월 검증: 기본 설정 MAE 16.9 → 이 설정 15.8만원 (2026-11-18 실험)
-    model = HistGradientBoostingRegressor(categorical_features="from_dtype", random_state=seed,
-                                          max_iter=2000, max_leaf_nodes=127)
-    pred = model.fit(X.iloc[:cut], y.iloc[:cut]).predict(X.iloc[cut:])
-    mae = mean_absolute_error(y.iloc[cut:], pred)
-    band = error_band(df.iloc[cut:], y.iloc[cut:] - pred)
-    return model.fit(X, y), mae, band
+    cut = int(len(df) * 0.8)
+    res = y.iloc[cut:] - RentModel(seed).fit(df.iloc[:cut]).predict(df.iloc[cut:])
+    return RentModel(seed).fit(df), float(res.abs().mean()), error_band(df.iloc[cut:], res)
 
 
 def price_gap(model, listing: pd.DataFrame) -> pd.Series:
-    """매물 환산월세 - 예측 시세. 음수면 시세보다 싸다."""
-    pred = model.predict(_prep(listing))
-    return converted_rent(listing["deposit"], listing["rent"]) - pred
+    """매물 환산월세 - 예측 시세(만원). 음수면 시세보다 싸다.
+    월세 매물은 '같은 보증금일 때 시세 월세'와의 차이 = 월세 차이, 전세 매물은 전세금 차이를 환산한 값."""
+    return converted_rent(listing["deposit"], listing["rent"]) - model.predict(listing)

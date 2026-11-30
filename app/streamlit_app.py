@@ -27,7 +27,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from kkc.commute.subway import nearest_station_by_walk, region_commute  # noqa: E402
-from kkc.price.model import BTYPES, ROOMS, band_for, converted_rent, price_gap  # noqa: E402
+from kkc.price.model import BTYPES, CONVERSION_RATE, ROOM_BINS, ROOMS, band_for, converted_rent, price_gap  # noqa: E402
 from kkc.ranking.rank import commute_relax, score_regions, tradeoff_suggestions  # noqa: E402
 from kkc.ui import SORTS, gap_label, pick_photo, sort_regions, tradeoff_lines  # noqa: E402
 from kkc.vision.fov import (STD_FOV_DEG, WIDE_FOV_DEG, crop_ratio, load_fov_model, predict_fov,  # noqa: E402
@@ -47,26 +47,36 @@ SAMPLE = pd.DataFrame({
     "amenity_cnt": [120, 95, 110, 140, 80, 200],
     "deposit_med": [500, 1000, 1000, 1000, 500, 1000], "rent_med": [45, 50, 52, 58, 43, 70],
 })  # 예시 값 — 실제 데이터로 교체
-EXAMPLE_LISTINGS = pd.DataFrame({  # 매물 비교 첫 화면용 예시 입력 (사용자가 표에서 바꾼다)
-    "name": ["매물 A", "매물 B", "매물 C"], "gu": ["동대문구", "중랑구", "중랑구"], "dong": ["회기동", "상봉동", "상봉동"],
-    "area_m2": [20.0, 18.0, 18.0], "floor": [3, 2, 3], "build_year": [2015, 2009, 2010],
-    "btype": ["단독다가구", "연립다세대", "연립다세대"], "deposit": [1000, 500, 500], "rent": [62, 40, 58]})
+EXAMPLE_LISTINGS = pd.DataFrame({  # 매물 비교 첫 화면용 예시 입력 (사용자가 표에서 바꾼다). 경희대 근처 동 위주
+    "name": [f"매물 {c}" for c in "ABCDEFGHIJKL"],
+    "gu": ["동대문구", "중랑구", "중랑구", "동대문구", "동대문구", "동대문구", "성북구", "광진구", "동대문구", "중랑구",
+           "동대문구", "성동구"],
+    "dong": ["회기동", "상봉동", "상봉동", "이문동", "휘경동", "제기동", "안암동", "화양동", "장안동", "면목동", "전농동", "용답동"],
+    "area_m2": [20.0, 18.0, 18.0, 17.0, 22.0, 19.0, 16.0, 20.0, 24.0, 21.0, 18.0, 23.0],
+    "floor": [3, 2, 3, 4, 2, 3, 2, 5, 3, 4, 1, 6],
+    "build_year": [2015, 2009, 2010, 2018, 2012, 2016, 2005, 2019, 2014, 2011, 2008, 2020],
+    "btype": ["단독다가구", "연립다세대", "연립다세대", "단독다가구", "단독다가구", "오피스텔", "단독다가구", "오피스텔",
+              "연립다세대", "단독다가구", "단독다가구", "오피스텔"],
+    "deposit": [1000, 500, 500, 500, 1000, 1000, 500, 1000, 1000, 500, 300, 1000],
+    "rent": [62, 40, 58, 48, 52, 60, 45, 58, 50, 42, 47, 63]})
+TOP_N = 10  # 매물 비교 순위에 보여줄 개수
 SEOUL_BOX = "126.76,37.70,127.19,37.42"  # 위치 검색을 서울 안으로 한정 (서,북,동,남)
-PAGES = ["동네 찾기", "매물 비교", "사진 화각"]
-PAGE_ICON = {"동네 찾기": ":material/home:", "매물 비교": ":material/view_column:", "사진 화각": ":material/photo_camera:"}
+PAGES = ["동네 찾기", "매물 비교"]  # 사진 화각은 매물 비교에서 매물을 누르면 팝업으로
+PAGE_ICON = {"동네 찾기": ":material/home:", "매물 비교": ":material/view_column:"}
 BLUE = "#326CF9"
 LINE_COLOR = {"1": "#0052A4", "2": "#00A84D", "3": "#EF7C1C", "4": "#00A5DE",  # 서울 지하철 호선 표준색
               "5": "#996CAC", "6": "#CD7C2F", "7": "#747F00", "8": "#E6186C", "9": "#BDB092"}
 SUBWAY_MAP = ROOT / "data/processed/subway_map.json"  # scripts/fetch_subway_map.py (OSM 실제 선로 + 역 이름)
 FILTER_KEYS = ["level", "kind", "room", "dep_m", "rent_원룸", "rent_투룸", "dep_j_원룸", "dep_j_투룸", "commute", "w",
-               "order2", "pick3"]
+               "order2"]
 
 st.set_page_config(page_title="KKC 자취방 추천", page_icon="🏠", layout="wide")
 ss = st.session_state
 for k in FILTER_KEYS + [k for k in ss if k.startswith(("sort_", "desc_"))]:  # 화면을 옮겨도 필터 값이 사라지지 않게 (그리지 않은 위젯 값은 Streamlit이 지운다)
     if k in ss:
         ss[k] = ss[k]
-ss.setdefault("page", PAGES[0])
+if ss.get("page") not in PAGES:  # 예전 세션에 '사진 화각' 화면이 남아 있으면
+    ss.page = PAGES[0]
 ss.setdefault("listings_df", EXAMPLE_LISTINGS)
 
 # 다방 데스크톱 치수: 헤더 80px, 레일 80px, 필터 줄 60px, 목록 400px. 흰 바탕 · #E1E1E1 선 · #326CF9 강조 · 보라 태그.
@@ -143,7 +153,19 @@ header[data-testid="stHeader"], [data-testid="stToolbar"] {{ display: none; }}
 .db-sq {{ width: 140px; height: 140px; flex: none; border-radius: 4px; background: #F0F5FF; color: {BLUE}; display: flex;
   flex-direction: column; align-items: center; justify-content: center; font-weight: 800; font-size: 34px; line-height: 1.15; }}
 .db-sq small {{ font-size: 13px; font-weight: 600; color: #656565; }}
-.db-room {{ flex: none; border-radius: 4px; display: block; }}
+.db-room {{ flex: none; border-radius: 4px; display: block; position: relative; }}
+.db-ex {{ position: absolute; left: 6px; top: 6px; font-size: 11px; font-weight: 700; color: #fff; background: rgba(0,0,0,.55);
+  padding: 2px 6px; border-radius: 3px; }}
+/* 매물 카드 전체를 누르면 화각 팝업: 카드 위에 투명 버튼을 덮는다 (사진 크레딧 링크는 그 위로) */
+[class*="st-key-card_"] {{ position: relative; }}
+[class*="st-key-cardbtn_"] {{ position: absolute !important; inset: 0; z-index: 3; width: 100% !important; height: 100%; }}
+[class*="st-key-cardbtn_"] div, [class*="st-key-cardbtn_"] button {{ width: 100% !important; height: 100% !important; }}
+[class*="st-key-cardbtn_"] button {{ opacity: 0; cursor: pointer; }}
+[class*="st-key-card_"]:hover .db-it {{ background: #F7F9FF; }}
+.db-cr {{ position: relative; z-index: 4; }}
+.db-more {{ font-size: 12px; font-weight: 700; color: {BLUE}; margin-top: 8px; }}
+[data-testid="stDialog"] .db-ph2 div {{ height: 340px; }}
+[data-testid="stDialog"] .db-md {{ padding: 18px 4px 8px; }}
 .db-pic {{ width: 140px; height: 140px; object-fit: cover; border-radius: 4px; display: block; }}
 .db-cr {{ display: block; width: 140px; margin-top: 4px; font-size: 11px; color: #979797 !important; text-decoration: none;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }}
@@ -161,8 +183,6 @@ header[data-testid="stHeader"], [data-testid="stToolbar"] {{ display: none; }}
 .db-tip small {{ color: #979797; }}
 .db-note {{ font-size: 12px; color: #979797; line-height: 1.6; padding: 14px 16px; }}
 /* 사진 화각 팝업 */
-.st-key-dim {{ background: rgba(0,0,0,.45); min-height: calc(100vh - 80px); padding: 32px 110px; }}
-.st-key-modal {{ background: #fff; border-radius: 6px; overflow: hidden; }}
 .db-ph2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }} .db-ph2 div {{ position: relative; height: 400px; overflow: hidden; background: #F3F3F3; }}
 .db-ph2 img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
 .db-ph2 span {{ position: absolute; left: 14px; top: 14px; font-size: 13px; font-weight: 700; color: #fff; background: rgba(0,0,0,.6);
@@ -174,13 +194,6 @@ header[data-testid="stHeader"], [data-testid="stToolbar"] {{ display: none; }}
 .db-fv {{ border: 1px solid #E1E1E1; border-radius: 6px; padding: 16px 18px; }} .db-fv h3 {{ font-size: 16px; font-weight: 800; margin: 0; }}
 .db-fv .d {{ display: flex; align-items: center; gap: 10px; margin-top: 8px; }} .db-fv .d b {{ font-size: 34px; color: #B26A00; }}
 .db-fv p {{ font-size: 13px; color: #656565; line-height: 1.6; margin-top: 10px; }}
-.st-key-pick {{ padding: 0 28px; }}
-.st-key-tools {{ background: #F7F7F7; border-top: 1px solid #EEE; padding: 10px 28px; gap: 12px; }}
-.st-key-tools > * {{ flex: 0 0 auto !important; width: auto !important; }} .st-key-tools > :last-child {{ flex: 1 1 auto !important; }}
-.db-tl {{ font-size: 14px; font-weight: 700; color: #444; white-space: nowrap; }}
-.st-key-tools [data-testid="stFileUploaderDropzone"] {{ padding: 6px 12px; background: #fff; border: 1px dashed #C9C9C9; border-radius: 4px; }}
-.st-key-tools [data-testid="stFileUploaderDropzoneInstructions"] svg {{ display: none; }}
-.db-ph2 svg {{ display: block; }}
 .st-key-foot {{ padding: 16px 24px; }}
 </style>""")
 
@@ -450,7 +463,7 @@ with body, st.container(key="fb", horizontal=True):
             w = st.slider("가까운 곳을 얼마나 중요하게?", 0, 100, 65, format="%d%%", key="w",
                           help="0% = 월세가 싼 곳만, 100% = 가까운 곳만")
             st.caption("← 월세가 싼 곳 · 가까운 곳 →")
-    elif page == "매물 비교":
+    else:  # 매물 비교
         with st.container(key="on_mine"), st.popover("내 후보 매물"):
             st.caption("매물 이름 · 보증금/월세")
             for _, li in ss.listings_df.iterrows():
@@ -458,8 +471,8 @@ with body, st.container(key="fb", horizontal=True):
         with st.popover(f"{room}"):
             room = st.radio("방", list(ROOMS), key="room", horizontal=True, format_func=lambda k: f"{k} ({ROOMS[k]})")
         with st.container(key="on_gap"), st.popover("시세 대비"):
-            st.caption("같은 구·동·면적·층·건축년도·건물용도의 AI 예측 시세와 이 매물의 환산 월세"
-                       "(월세 + 보증금×5.5%÷12)를 비교해요.")
+            st.caption("같은 구·동·면적·층·건축년도·건물용도·보증금일 때 AI가 예측한 신규 계약 월세와 비교해요. "
+                       "전세는 전세금 시세와 비교하고, 배지의 차이는 환산 월세(월세 + 보증금×5.5%÷12) 기준이에요.")
         with st.popover(f"통학 {max_commute}분"):
             max_commute = st.slider("통학·통근 최대(분)", 10, 90, 45, step=5, key="commute")
         with st.popover("＋ 매물 추가"), st.container(key="editor"):
@@ -473,8 +486,6 @@ with body, st.container(key="fb", horizontal=True):
                                "deposit": st.column_config.NumberColumn("보증금(만원)"),
                                "rent": st.column_config.NumberColumn("월세(만원)")})
             ss.listings_df = edited.reset_index(drop=True)
-    else:
-        st.html('<div style="height:36px"></div>')
 weights = {"rent": (1 - w / 100) * 0.85, "commute": w / 100 * 0.85, "amenity": 0.15}
 
 # ── 계산 (원래 로직 그대로) ──
@@ -548,30 +559,84 @@ def photo_src(file: str) -> str:
     return "data:image/webp;base64," + base64.b64encode((PHOTOS / file).read_bytes()).decode()
 
 
-def room_thumb(i: int) -> str:
-    """매물 썸네일: 받아 둔 Unsplash 예시 사진 + 작가 크레딧(Unsplash 가이드라인), 없으면 일러스트."""
+@st.cache_data
+def photo_manifest() -> dict:
     m = PHOTOS / "_pool/manifest.json"
-    p = pick_photo(json.loads(m.read_text(encoding="utf-8")), room, i) if m.exists() else None
+    return json.loads(m.read_text(encoding="utf-8")) if m.exists() else {}
+
+
+def room_of(area_m2: float) -> str:
+    return "원룸" if area_m2 <= ROOM_BINS[1] else "투룸"
+
+
+def room_thumb(i: int, rm: str | None = None) -> str:
+    """썸네일: 받아 둔 Unsplash 예시 사진 + 작가 크레딧(Unsplash 가이드라인), 없으면 일러스트.
+    실제 매물·동네 사진이 아니라서 '예시 사진' 표시를 붙인다."""
+    p = pick_photo(photo_manifest(), rm or room, i)
     if p is None:
         return room_svg(i)
-    return (f'<div class="db-room"><img class="db-pic" src="{photo_src(p["file"])}">'
+    return (f'<div class="db-room"><img class="db-pic" src="{photo_src(p["file"])}"><span class="db-ex">예시 사진</span>'
             f'<a class="db-cr" href="{esc(p["author_url"])}" target="_blank">© {esc(p["author"])} / Unsplash</a></div>')
 
 
-def sample_room(crop: float = 1.0) -> str:
-    """광각으로 찍은 듯한 예시 방 그림. crop<1이면 가운데를 잘라 표준 렌즈 시야처럼 보여 준다."""
-    w, h = 600 * crop, 400 * crop
-    return svg_img(f'<svg viewBox="{(600 - w) / 2:.1f} {(400 - h) / 2:.1f} {w:.1f} {h:.1f}" preserveAspectRatio="xMidYMid slice" '
-            'width="600" height="400">'
-            '<rect width="600" height="400" fill="#F6F2EC"/>'
-            '<polygon points="0,0 600,0 455,80 145,80" fill="#E8E3DC"/>'
-            '<polygon points="0,0 145,80 145,300 0,400" fill="#DCD6CE"/>'
-            '<polygon points="600,0 455,80 455,300 600,400" fill="#D4CEC6"/>'
-            '<polygon points="0,400 145,300 455,300 600,400" fill="#C9B49A"/>'
-            '<rect x="250" y="110" width="100" height="74" fill="#CFE5F3" stroke="#fff" stroke-width="7"/>'
-            '<rect x="190" y="220" width="90" height="46" rx="6" fill="#B89C82"/>'
-            '<rect x="420" y="140" width="28" height="130" fill="#C9AE92"/>'
-            '<rect x="0" y="240" width="50" height="80" fill="#DCCDB8"/></svg>', style="width:100%;height:100%;object-fit:cover")
+@st.cache_data(show_spinner="화각 모델로 예측 중…")
+def photo_fov(file: str) -> float:
+    """예시 사진의 화각 예측(°). 같은 사진은 한 번만 돌린다."""
+    return predict_fov(fov_model, Image.open(PHOTOS / file).convert("RGB"))
+
+
+def fov_panel(est: float | None, example: bool) -> str:
+    """화각 분석 박스. est=None이면 모델이 없다는 안내 (숫자를 지어내지 않는다)."""
+    if est is None:
+        return ('<div class="db-fv"><h3>사진 화각 분석</h3><p>화각 모델(models/fov.pt)이 아직 없어서 예측하지 못했어요. '
+                '<code>python scripts/train_fov.py ...</code>로 학습하면 여기에 예측 화각이 나와요.</p></div>')
+    r = crop_ratio(est)
+    tone = "warn" if r < 0.9 else "good"
+    return (f'<div class="db-fv"><h3>사진 화각 분석 (AI 예측)</h3><div class="d"><b style="color:{"#B26A00" if tone == "warn" else "#12A150"}">'
+            f'{est:.0f}°</b><span class="db-tg {tone}" style="font-size:13px;margin:0">{wide_angle_flag(est)}</span></div>'
+            f'<p>EfficientNet-B0 화각 모델이 이 사진의 수평 화각을 {est:.0f}°로 예측했어요. '
+            f'표준 렌즈(약 {STD_FOV_DEG:.0f}°)보다 넓게 찍히면 방이 실제보다 넓어 보일 수 있어요. '
+            + (f'오른쪽은 1x로 찍었을 때 보이는 범위(가로·세로 {r * 100:.0f}%)예요. ' if r < 1
+               else f'{WIDE_FOV_DEG:.0f}°보다 좁아 표준에 가까워서 자르지 않았어요. ')
+            + ('지금 사진은 Unsplash 예시 사진이에요. ' if example else '')
+            + '참고 정보이며 허위 매물 판정이 아니에요.</p></div>')
+
+
+def listing_html(li, r) -> str:
+    """팝업 왼쪽: 매물 정보 + AI 시세 + 통학·편의시설."""
+    rows_html = ""
+    if price:
+        text, tone = gap_tag(r["시세 대비(만원)"], li)
+        rows_html += (f'<tr><td>AI 예측 시세</td><td>{market_text(li, r["시세 대비(만원)"])} '
+                      f'<span class="db-tg {tone}">{text}</span></td></tr>')
+    rows_html += (f'<tr><td>{esc(place.strip()) or "직장·학교"}까지</td><td>{r.commute_min:.0f}분</td></tr>'
+                  f'<tr><td>편의시설</td><td>{r.amenity_cnt:,.0f}곳 ({esc(li.gu)})</td></tr>')
+    return (f'<div><h2>월세 {li.deposit:,.0f}/{li.rent:,.0f}</h2>'
+            f'<div class="s">{esc(li.gu)} {esc(li.dong)} · {li.area_m2:g}㎡ · {li.floor:g}층 · {li.build_year:g}년 · '
+            f'{esc(li.btype)}</div><table class="db-tbl">{rows_html}</table></div>')
+
+
+@st.dialog("매물 사진 화각", width="large")
+def fov_dialog(li, r, i: int):
+    """매물 카드를 누르면: 매물 사진(예시) → 화각 모델 예측 → 표준 렌즈(1x) 시야 복원. 다른 사진을 올려도 된다."""
+    p = pick_photo(photo_manifest(), room_of(li.area_m2), i)
+    photo, info_box = st.container(), st.container()
+    up = st.file_uploader("이 매물의 실제 사진으로 다시 분석 (jpg·png)", type=["jpg", "jpeg", "png"])
+    if up:
+        img, label = Image.open(up).convert("RGB"), "올라온 사진"
+        est = predict_fov(fov_model, img) if fov_model else None
+    elif p:
+        img, label = Image.open(PHOTOS / p["file"]).convert("RGB"), "매물 사진 (예시)"
+        est = photo_fov(p["file"]) if fov_model else None
+    else:
+        img, label, est = None, "", None
+    if img is not None:
+        right = (f'<div><img src="{img_b64(restore_standard_view(img, est))}"><span class="o">표준 렌즈(1x) 시야</span></div>'
+                 if est is not None else '<div></div>')
+        photo.html(f'<div class="db-ph2"><div><img src="{img_b64(img)}"><span>{label}</span></div>{right}</div>')
+        if not up and p:
+            photo.caption(f'사진: [{p["author"]}]({p["author_url"]}) / Unsplash — 실제 매물 사진이 아닌 예시예요.')
+    info_box.html(f'<div class="db-md">{listing_html(li, r)}{fov_panel(est, example=not up)}</div>')
 
 
 def compare_listings():
@@ -597,9 +662,17 @@ SRC = ("보증금·월세: 서울특별시 전월세가 정보(서울 열린데�
        "TOPIS 구간 평균 운행시간·운행횟수(2026-11-09~13 평일 7~8시, 대기 = 배차 간격의 절반). 동 위치·편의시설: "
        f"소상공인시장진흥공단 상가정보(2026-09, 동 위치 = 그 동 상가 좌표 중앙값). 동 단위는 최근 12개월 거래 {MIN_DEALS}건 "
        "이상인 동만. 위치 검색·지도: OpenStreetMap.")
-MODEL_NOTE = (f"AI 예측 시세: Gradient Boosting 환산월세 예측(계약 {price['period'].replace('~', '–')}, 최근 계약 20% 검증 "
-              f"MAE {price['mae']:.1f}만 원) · 싼 편/비싼 편 = 같은 계약·방 종류 실제 계약의 예측 오차 하위·상위 10% 밖"
+MODEL_NOTE = (f"AI 예측 시세: Gradient Boosting — 월세는 같은 보증금일 때의 월세, 전세는 전세금을 신규 계약 기준으로 예측"
+              f"(계약 {price['period'].replace('~', '–')}, 최근 계약 20% 검증 MAE 환산 {price['mae']:.1f}만 원)"
+              " · 싼 편/비싼 편 = 같은 계약·방 종류 실제 계약의 예측 오차 하위·상위 10% 밖"
               " · 참고 정보" if price else "가격 모델이 없어 시세 비교는 생략했어요.")
+
+
+def market_text(li, gap: float) -> str:
+    """AI 시세를 매물과 같은 단위로: 월세 매물은 같은 보증금일 때 월세, 전세 매물은 전세금."""
+    if li.rent > 0:
+        return f"AI 시세 월세 <b>{li.rent - gap:.0f}만</b> (보증금 {li.deposit:,.0f}만 기준)"
+    return f"AI 시세 전세 <b>{won(li.deposit - gap * 12 / (CONVERSION_RATE))}</b>"
 
 
 def gap_tag(gap: float, li) -> tuple[str, str]:
@@ -635,9 +708,7 @@ if page == "동네 찾기":
         with st.container(height=690, border=False):
             if not shown.empty:  # st.html("")은 오류라 빈 목록이면 건너뜀
                 st.html("".join(
-                f'<div class="db-it"><div class="db-sq">'
-                + (f'{r.rent_med:.0f}<small>만 원/월</small>' if r.rent_med else f'{won(r.deposit_med)}<small>전세금</small>')
-                + '</div><div>'
+                f'<div class="db-it">{room_thumb(r["rank"] - 1)}<div>'
                 f'<div class="db-pr">{f"월세 {r.deposit_med:,.0f}/{r.rent_med:.0f}" if r.rent_med else "전세 " + won(r.deposit_med)}</div>'
                 f'<div class="db-l1">{esc(r.region)}{" · " + esc(r.station) + "역 근처" if "station" in r else ""}'
                 f'{f" (도보 {r.walk_min:.0f}분)" if "walk_min" in r else ""}'
@@ -682,7 +753,7 @@ if page == "동네 찾기":
         st.caption((SRC + " " + MODEL_NOTE).replace("~", r"\~"))
 
 # ── 2. 매물 비교: 카드 목록 + 지도 ──
-elif page == "매물 비교":
+else:
     info, picked = compare_listings()
     col_list, col_map = body.columns([400, 960], gap=None)
     with col_list, st.container(key="list"):
@@ -693,31 +764,37 @@ elif page == "매물 비교":
         rows = picked.assign(rank=picked.index + 1) if not picked.empty else picked
         if order == "싼 순" and price and not rows.empty:
             rows = rows.sort_values("시세 대비(만원)")
-        cards = ""
-        for _, r in rows.iterrows():
-            li = info.loc[r.region]
-            tags = f'<span class="db-tg">종합 {r["rank"]}위</span>'
-            pred = ""
-            if price:
-                text, tone = gap_tag(r["시세 대비(만원)"], li)
-                tags += f'<span class="db-tg {tone}">{text}</span>'
-                pred = (f'<div class="db-l2">AI 예측 {r.pred_rent - r["시세 대비(만원)"]:.1f}만 / '
-                        f'환산 {r.pred_rent:.1f}만</div>')
-            cards += (f'<div class="db-it">{room_thumb(r.name)}<div>'
-                      f'<div class="db-pr">월세 {li.deposit:,.0f}/{li.rent:,.0f}</div>'
-                      f'<div class="db-l1">{room} · {li.area_m2:g}㎡ · {li.floor:g}층 · {li.build_year:g}년</div>'
-                      f'<div class="db-l1">{esc(li.gu)} {esc(li.dong)} · 통학 {r.commute_min:.0f}분</div>'
-                      f'{pred}{tags}</div></div>')
-        if len(picked) < len(info):
-            cards += (f'<div class="db-note">예산·통학 조건을 넘는 매물 {len(info) - len(picked)}개는 제외됐어요 '
-                      '(예산 = 보증금·월세 최대를 환산월세로).</div>')
+        rows = rows.head(TOP_N)
         with st.container(height=690, border=False):
-            st.html(cards + f'<div class="db-note">{MODEL_NOTE}</div>')
+            for _, r in rows.iterrows():
+                li = info.loc[r.region]
+                i = info.index.get_loc(r.region)  # 사진은 순위가 아니라 매물에 붙인다 (정렬을 바꿔도 같은 사진)
+                tags = f'<span class="db-tg">종합 {r["rank"]}위</span>'
+                pred = ""
+                if price:
+                    text, tone = gap_tag(r["시세 대비(만원)"], li)
+                    tags += f'<span class="db-tg {tone}">{text}</span>'
+                    pred = f'<div class="db-l2">{market_text(li, r["시세 대비(만원)"])}</div>'
+                with st.container(key=f"card_{r.name}"):
+                    st.html(f'<div class="db-it">{room_thumb(i, room_of(li.area_m2))}<div>'
+                            f'<div class="db-pr">월세 {li.deposit:,.0f}/{li.rent:,.0f}</div>'
+                            f'<div class="db-l1">{room_of(li.area_m2)} · {li.area_m2:g}㎡ · {li.floor:g}층 · {li.build_year:g}년</div>'
+                            f'<div class="db-l1">{esc(li.gu)} {esc(li.dong)} · 통학 {r.commute_min:.0f}분</div>'
+                            f'{pred}{tags}<div class="db-more">눌러서 사진 화각 보기 ›</div></div></div>')
+                    if st.button(f"{r.region} 사진 화각 보기", key=f"cardbtn_{r.name}"):
+                        fov_dialog(li, r, i)
+            notes = ""
+            if len(picked) > TOP_N:
+                notes += f'<div class="db-note">종합 {TOP_N}위까지만 보여요 (조건에 맞는 매물 {len(picked)}개).</div>'
+            if len(picked) < len(info):
+                notes += (f'<div class="db-note">예산·통학 조건을 넘는 매물 {len(info) - len(picked)}개는 제외됐어요 '
+                          '(예산 = 보증금·월세 최대를 환산월세로).</div>')
+            st.html(notes + f'<div class="db-note">{MODEL_NOTE}</div>')
     with col_map:
         if dest and not picked.empty:
             by_gu = regions.set_index("region")
             pts, stns, seen = [], [], {}
-            for _, r in picked.iterrows():
+            for _, r in picked.head(TOP_N).iterrows():
                 li = info.loc[r.region]
                 g = by_gu.loc[li.gu]
                 n = seen[li.gu] = seen.get(li.gu, -1) + 1  # 같은 구 매물은 대표역 주변에 살짝 벌려 놓는다
@@ -731,54 +808,3 @@ elif page == "매물 비교":
         elif not dest:
             st.info("실제 데이터를 빌드하면 여기에 지도가 보여요.")
 
-# ── 3. 사진 화각: 다방 상세 팝업처럼 사진 2장 + 매물 정보 + 화각 분석 ──
-else:
-    info, picked = compare_listings()
-    with body, st.container(key="dim"), st.container(key="modal"):
-        photo = st.container()  # 사진 2장은 맨 위, 업로드·매물 선택은 맨 아래 회색 바
-        info_box = st.container()
-        with st.container(key="tools", horizontal=True, vertical_alignment="center"):
-            st.html('<span class="db-tl">어느 매물의 사진인가요?</span>')
-            names = list(info.index) if not picked.empty else []
-            pick = (st.selectbox("매물", names, key="pick3", label_visibility="collapsed", width=200)
-                    if names else None)
-            up = st.file_uploader("매물 사진 올리기", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
-        est, sample = None, False
-        if up:
-            img = Image.open(up).convert("RGB")
-            est = predict_fov(fov_model, img) if fov_model else None
-            if est is None:
-                with info_box, st.container(key="pick"):
-                    est = st.number_input("추정 화각(°) — 화각 모델(models/fov.pt) 학습 전 임시 입력", 40.0, 130.0, 108.0)
-            photo.html(f'<div class="db-ph2"><div><img src="{img_b64(img)}"><span>올라온 사진</span></div>'
-                       f'<div><img src="{img_b64(restore_standard_view(img, est))}"><span class="o">표준 렌즈(1x) 시야</span></div></div>')
-        else:  # 업로드 전에는 예시 방 그림으로 화면 구성을 보여 준다 (오른쪽은 실제 crop_ratio로 자른 것)
-            est, sample = 108.0, True
-            photo.html(f'<div class="db-ph2"><div>{sample_room()}<span>예시 사진 (광각 108°)</span></div>'
-                       f'<div>{sample_room(crop_ratio(est))}<span class="o">표준 렌즈(1x) 시야</span></div></div>')
-        left = '<div><h2>매물을 골라 주세요</h2><div class="s">매물 비교 화면에서 매물을 추가할 수 있어요.</div></div>'
-        if pick is not None:
-            li, r = info.loc[pick], picked.set_index("region").loc[pick]
-            rows_html = ""
-            if price:
-                text, tone = gap_tag(r["시세 대비(만원)"], li)
-                rows_html += (f'<tr><td>AI 예측 시세</td><td><b>{r.pred_rent - r["시세 대비(만원)"]:.1f}만</b> (환산 '
-                              f'{r.pred_rent:.1f}만) <span class="db-tg {tone}">{text}</span></td></tr>')
-            rows_html += (f'<tr><td>{esc(place.strip()) or "직장·학교"}까지</td><td>{r.commute_min:.0f}분</td></tr>'
-                          f'<tr><td>편의시설</td><td>{r.amenity_cnt:,.0f}곳 ({esc(li.gu)})</td></tr>')
-            left = (f'<div><h2>월세 {li.deposit:,.0f}/{li.rent:,.0f}</h2>'
-                    f'<div class="s">{esc(li.gu)} {esc(li.dong)} · {li.area_m2:g}㎡ · {li.floor:g}층 · {li.build_year:g}년 · '
-                    f'{esc(li.btype)}</div><table class="db-tbl">{rows_html}</table></div>')
-        if est is not None:
-            tone = "warn" if crop_ratio(est) < 0.9 else "good"
-            right = (f'<div class="db-fv"><h3>사진 화각 분석</h3><div class="d"><b style="color:{"#B26A00" if tone == "warn" else "#12A150"}">'
-                     f'{est:.0f}°</b><span class="db-tg {tone}" style="font-size:13px;margin:0">{wide_angle_flag(est)}</span></div>'
-                     f'<p>표준 렌즈(약 {STD_FOV_DEG:.0f}°)보다 넓게 찍히면 방이 실제보다 넓어 보일 수 있어요. '
-                     + (f'오른쪽은 1x로 찍었을 때 보이는 범위(가로·세로 {crop_ratio(est) * 100:.0f}%)예요. ' if crop_ratio(est) < 1
-                        else f'이 사진은 {WIDE_FOV_DEG:.0f}°보다 좁아 표준에 가까워서 자르지 않았어요. ')
-                     + '참고 정보이며 허위 매물 판정이 아니에요.'
-                     + (' <b>지금은 예시예요 — 아래에서 매물 사진을 올려 보세요.</b>' if sample else '') + '</p></div>')
-        else:
-            right = ('<div class="db-fv"><h3>사진 화각 분석</h3><p>사진을 올리면 화각을 추정하고, 사람 눈에 가까운 표준 렌즈(1x) '
-                     '시야로 바꿔 보여드려요. 참고 정보이며 허위 매물 판정이 아니에요.</p></div>')
-        info_box.html(f'<div class="db-md">{left}{right}</div>')
